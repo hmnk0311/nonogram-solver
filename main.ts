@@ -406,6 +406,17 @@ type BeamState = {
 function beamSolve(p: Puzzle, fixed: Int8Array, seed: number, beamWidth: number, perState: number): Int8Array | null {
   const { width: W, height: H, rows, cols } = p;
   const rng = mulberry32(seed);
+  // One deterministic envelope for the whole beam run: state expansions and
+  // sampled candidates are counted, and the run gives up when the envelope
+  // is spent. On the practice boards the beam dies at its first step, which
+  // is cheap; a board whose frontier survives must not be able to spend
+  // unbounded work, so survival is capped too, in counts, never by clock.
+  const envelope = { expansions: 900, candidates: 26000 };
+  const spend = (candidates: number): boolean => {
+    envelope.expansions--;
+    envelope.candidates -= candidates;
+    return envelope.expansions >= 0 && envelope.candidates >= 0;
+  };
   const colSuffix: number[][] = cols.map((c) => {
     const s = new Array<number>(c.length + 1).fill(0);
     for (let j = c.length - 1; j >= 0; j--) s[j] = s[j + 1]! + c[j]!;
@@ -749,6 +760,7 @@ function beamSolve(p: Puzzle, fixed: Int8Array, seed: number, beamWidth: number,
     const next = new Map<string, BeamState>();
     for (const st of beam) {
       const cands = y + 1 < H ? pairGenerate(st, y, perState * 14, perState) : generate(st, y, perState * 14, perState);
+      if (!spend(cands.length)) return null;
       for (const cand of cands) {
         const key = String.fromCharCode(...cand.idx) + '|' + String.fromCharCode(...cand.run);
         const prev = next.get(key);
@@ -807,7 +819,7 @@ function solve(p: Puzzle): Int8Array {
       const hit = beamSolve(p, grid, seed, w, per);
       if (hit) return hit;
     }
-    const hit = searchCells(p, 40_000);
+    const hit = searchCells(p, 20_000);
     if (hit) return hit;
   }
   return grid;
