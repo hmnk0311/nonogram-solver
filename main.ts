@@ -34,11 +34,32 @@ function parsePuzzle(text: string): Puzzle {
 // usable only when both tables accept its two sides. A cell is filled when
 // some usable placement covers it and it can never sit in a gap, empty when
 // the reverse holds, and stays unknown when both remain possible.
+// Scratch buffers for solveLine, reused across calls (the solver is
+// single-threaded and solveLine never re-enters itself), keyed by line
+// length and block count. Allocation churn, not arithmetic, is the hot cost
+// when probing runs this hundreds of thousands of times.
+const lineScratch = new Map<string, { filledPref: Int32Array; emptyPref: Int32Array; fwd: Uint8Array; bwd: Uint8Array; mayBeEmpty: Uint8Array; cover: Int32Array }>();
+function scratchFor(n: number, k: number) {
+  const key = n + ':' + k;
+  let s = lineScratch.get(key);
+  if (!s) {
+    s = {
+      filledPref: new Int32Array(n + 1),
+      emptyPref: new Int32Array(n + 1),
+      fwd: new Uint8Array((k + 1) * (n + 1)),
+      bwd: new Uint8Array((k + 1) * (n + 2)),
+      mayBeEmpty: new Uint8Array(n),
+      cover: new Int32Array(n + 1),
+    };
+    lineScratch.set(key, s);
+  }
+  return s;
+}
+
 function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
   const n = line.length;
   const k = clue.length;
-  const filledPref = new Int32Array(n + 1);
-  const emptyPref = new Int32Array(n + 1);
+  const { filledPref, emptyPref, fwd, bwd, mayBeEmpty, cover } = scratchFor(n, k);
   for (let i = 0; i < n; i++) {
     filledPref[i + 1] = filledPref[i]! + (line[i] === FILLED ? 1 : 0);
     emptyPref[i + 1] = emptyPref[i]! + (line[i] === EMPTY ? 1 : 0);
@@ -49,7 +70,6 @@ function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
 
   // fwd[(j * (n + 1)) + i]: blocks 0..j-1 can be placed inside [0, i).
   const stride = n + 1;
-  const fwd = new Uint8Array((k + 1) * stride);
   for (let i = 0; i <= n; i++) fwd[i] = gapFits(0, i) ? 1 : 0;
   for (let j = 1; j <= k; j++) {
     const len = clue[j - 1]!;
@@ -68,7 +88,6 @@ function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
 
   // bwd[(j * (n + 2)) + i]: blocks j..k-1 can be placed inside [i, n).
   const stride2 = n + 2;
-  const bwd = new Uint8Array((k + 1) * stride2);
   for (let i = 0; i <= n; i++) bwd[k * stride2 + i] = gapFits(i, n) ? 1 : 0;
   for (let j = k - 1; j >= 0; j--) {
     const len = clue[j]!;
@@ -84,7 +103,7 @@ function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
 
   // A cell can stay empty when some split point j lets the first j blocks end
   // by c and the rest start after c.
-  const mayBeEmpty = new Uint8Array(n);
+  mayBeEmpty.fill(0);
   for (let c = 0; c < n; c++) {
     if (line[c] === FILLED) continue;
     for (let j = 0; j <= k; j++) {
@@ -96,7 +115,7 @@ function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
   }
   // Difference array over every usable block placement: covered cells may be
   // filled, and a cell covered by at least one placement is a candidate.
-  const cover = new Int32Array(n + 1);
+  cover.fill(0);
   for (let j = 0; j < k; j++) {
     const len = clue[j]!;
     for (let s = 0; s + len <= n; s++) {
@@ -129,6 +148,10 @@ function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
 // line solves, the unit every budget in this file is denominated in.
 type LineResult = { status: 'solved' | 'stuck' | 'contradiction'; work: number };
 
+// Shared line buffers for lineSolve (never used re-entrantly).
+let lineBuf = new Int8Array(0);
+let lineOut = new Int8Array(0);
+
 function lineSolve(
   p: Puzzle,
   grid: Int8Array,
@@ -139,8 +162,12 @@ function lineSolve(
   const { width: W, height: H, rows, cols } = p;
   const dirtyR = seedRows ?? new Uint8Array(H).fill(1);
   const dirtyC = seedCols ?? new Uint8Array(W).fill(1);
-  const buf = new Int8Array(Math.max(W, H));
-  const out = new Int8Array(Math.max(W, H));
+  if (lineBuf.length < Math.max(W, H)) {
+    lineBuf = new Int8Array(Math.max(W, H));
+    lineOut = new Int8Array(Math.max(W, H));
+  }
+  const buf = lineBuf;
+  const out = lineOut;
   let work = 0;
   for (;;) {
     let progressed = false;
@@ -760,7 +787,7 @@ function solve(p: Puzzle): Int8Array {
   if (first.status === 'solved') return grid;
   const area = p.width * p.height;
   if (area <= 2600) {
-    const hit = searchCells(p, 400_000);
+    const hit = searchCells(p, 250_000);
     if (hit) return hit;
   } else {
     let seedBase = 2166136261 >>> 0;
@@ -780,7 +807,7 @@ function solve(p: Puzzle): Int8Array {
       const hit = beamSolve(p, grid, seed, w, per);
       if (hit) return hit;
     }
-    const hit = searchCells(p, 60_000);
+    const hit = searchCells(p, 40_000);
     if (hit) return hit;
   }
   return grid;
